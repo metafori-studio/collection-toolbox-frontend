@@ -172,10 +172,27 @@ const mapContainer = ref<HTMLDivElement | null>(null);
 const toClean = (pts: MapPoint[]): [number, number][] => pts.map((p): [number, number] => [p.longitude, p.latitude]);
 const mapPointsClean = computed(() => toClean(mapPoints));
 
-function calculateDefaultCamera(points: [number, number][]): CameraOptions {
-  const DEFAULT_CENTER: [number, number] = [19.7, 49.2];
-  const DEFAULT_ZOOM = 7;
-  const DEFAULT_SINGLE_POINT_ZOOM = 11;
+const DEFAULT_CENTER: [number, number] = [19.7, 49.2];
+const DEFAULT_ZOOM = 7;
+const DEFAULT_SINGLE_POINT_ZOOM = 11;
+const FIT_PADDING_DESKTOP: mapboxgl.PaddingOptions = {
+  top: 30,
+  right: 30,
+  bottom: 30,
+  left: 320,
+};
+const FIT_PADDING_MOBILE: mapboxgl.PaddingOptions = {
+  top: 20,
+  right: 20,
+  bottom: 20,
+  left: 20,
+};
+
+const isDesktop = () => window.innerWidth >= 768;
+
+// Camera fitting all current points into view; computed on demand, because points may arrive after mount
+function calculateDefaultCamera(): CameraOptions {
+  const points = mapPointsClean.value;
 
   if (!points.length) return {
     center: DEFAULT_CENTER,
@@ -187,15 +204,37 @@ function calculateDefaultCamera(points: [number, number][]): CameraOptions {
     zoom: DEFAULT_SINGLE_POINT_ZOOM,
   };
 
-  const lng = points.reduce((s, c) => s + c[0], 0) / points.length;
-  const lat = points.reduce((s, c) => s + c[1], 0) / points.length;
+  const lngs = points.map(([lng]) => lng);
+  const lats = points.map(([, lat]) => lat);
+
+  // Bounding box of the most extreme points, fitted into the map with padding.
+  // Mapbox v3 averages opposite paddings (they only affect zoom), so the asymmetry is applied as a center offset.
+  // (`offset` is read at runtime, but missing in mapbox-gl's CameraOptions type)
+  const padding = isDesktop() ? FIT_PADDING_DESKTOP : FIT_PADDING_MOBILE;
+  const { top = 0, right = 0, bottom = 0, left = 0 } = padding;
+  const fitOptions: CameraOptions & { offset: [number, number] } = {
+    padding,
+    offset: [(left - right) / 2, (top - bottom) / 2],
+    maxZoom: DEFAULT_SINGLE_POINT_ZOOM,
+  };
+  const camera = map?.cameraForBounds(
+    [[Math.min(...lngs), Math.min(...lats)], [Math.max(...lngs), Math.max(...lats)]],
+    fitOptions,
+  );
+  // Includes bearing and pitch the fit was calculated for, so a rotated/tilted map gets reset
+  if (camera) return {
+    center: camera.center,
+    zoom: camera.zoom,
+    bearing: camera.bearing,
+    pitch: camera.pitch,
+  };
+
+  // Map not created yet, or padding doesn't fit the container – fall back to default
   return {
-    center: [lng, lat],
+    center: DEFAULT_CENTER,
     zoom: DEFAULT_ZOOM,
   };
 }
-
-const MAP_DEFAULT = calculateDefaultCamera(mapPointsClean.value);
 
 type SelectedPoint = { id: string; localization_degree: 1 | 2 | 3 };
 const selectedPoint = ref<SelectedPoint | null>(null);
@@ -347,11 +386,12 @@ onMounted(() => {
     },
     container: mapContainer.value,
     style: 'mapbox://styles/mapbox/satellite-v9',
-    center: MAP_DEFAULT.center,
-    zoom: MAP_DEFAULT.zoom,
+    ...calculateDefaultCamera(),
     scrollZoom: { around: 'center' },
     attributionControl: false,
   });
+  // Fitting the bounds needs the map (its container size), so it's applied right after creation
+  map.jumpTo(calculateDefaultCamera());
 
   map.on('style.load', addPoints);
   map.on('move', updatePopoverPosition);
@@ -388,6 +428,7 @@ const tileTypeOptions = computed(() => [
 watch(() => mapPoints, () => {
   const source = map?.getSource('points') as mapboxgl.GeoJSONSource | undefined;
   source?.setData(pointsGeoJSON());
+  map?.jumpTo(calculateDefaultCamera());
 }, { deep: true });
 
 watch(tileType, (key) => {
@@ -401,7 +442,7 @@ watch(tileType, (key) => {
 
 const zoomIn = () => map?.zoomIn();
 const zoomOut = () => map?.zoomOut();
-const center = () => map?.flyTo(MAP_DEFAULT);
+const center = () => map?.flyTo(calculateDefaultCamera());
 const copyCoordinates = () => {
   const text = mapPointsClean.value
     .map(([lng, lat]: [number, number]) => `${lat}, ${lng}`)
